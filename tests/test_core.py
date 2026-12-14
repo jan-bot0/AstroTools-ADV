@@ -24,6 +24,20 @@ def test_safe_eval_rejects(bad):
         p.safe_eval(bad)
 
 
+@pytest.mark.parametrize("sec_bad", [
+    'np.save("x", [1])',
+    'np.load("x", allow_pickle=True)',
+    'np.ctypeslib.load_library("a", "b")',
+    'np.f2py',
+    'np.lib.npyio',
+    'ones(10**9)',
+    'arange(10**9)',
+])
+def test_safe_eval_security_restrictions(sec_bad):
+    with pytest.raises(p.ParseError):
+        p.safe_eval(sec_bad)
+
+
 def test_quantity_parsing():
     assert p.parse_quantity("3.5 km/s") == 3.5 * u.km / u.s
     assert p.parse_quantity("42", default_unit="m") == 42 * u.m
