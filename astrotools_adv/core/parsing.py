@@ -253,7 +253,7 @@ def parse_quantity(text: str, default_unit: Optional[Any] = None,
 
 
 def parse_float_list(text: str, name: str = "values") -> np.ndarray:
-    """Parse numbers separated by numbers/whitespace/semicolons/newlines."""
+    """Parse numbers separated by commas/whitespace/semicolons/newlines."""
     parts = [p for p in re.split(r"[\s,;]+", (text or "").strip()) if p]
     if not parts:
         raise ParseError(f"{name}: no numbers given.")
@@ -280,5 +280,52 @@ def parse_array(text: str, name: str = "values") -> np.ndarray:
 # --------------------------------------------------------------------------- #
 # Astronomy objects
 # --------------------------------------------------------------------------- #
-def parse_angle(text: str, default_unit: Any = u.deg, name: str = "angle") -> Any:
-    pass
+def parse_angle(text: str, default_unit: Any = u.deg, name: str = "angle") -> Angle:
+    text = (text or "").strip()
+    if not text:
+        raise ParseError(f"{name}: empty angle.")
+    m = _NUM_UNIT.match(text.replace(",", "."))
+    if m:
+        return float(m.group(1)) * parse_unit(m.group(2) or default_unit, name)
+    value = safe_eval(text)
+    if isinstance(value, Angle):
+        return value
+    if isinstance(value, u.Quantity):
+        return Angle(value)
+    if isinstance(value, (int, float)):
+        return value * default_unit
+    raise ParseError(f"{name}: {text!r} is not an angle.")
+
+
+def parse_time(text: str, scale: Optional[str] = None, fmt: Optional[str] = None,
+               name: str = "time") -> Time:
+    text = (text or "").strip()
+    if not text:
+        raise ParseError(f"{name}: empty time.")
+    if text.lower() == "now":
+        return Time.now()
+    try:
+        kwargs = {}
+        if scale:
+            kwargs["scale"] = scale
+        if fmt:
+            kwargs["format"] = fmt
+        return Time(text, **kwargs)
+    except Exception as exc:
+        raise ParseError(f"{name}: invalid time {text!r} ({exc}).") from None
+
+
+def parse_skycoord(text: str, name: str = "coordinate") -> SkyCoord:
+    text = (text or "").strip()
+    if not text:
+        raise ParseError(f"{name}: empty coordinate.")
+    parts = [p.strip() for p in re.split(r"[\s,]+", text) if p.strip()]
+    try:
+        if len(parts) >= 2:
+            try:
+                return SkyCoord(parts[0], parts[1], unit=(u.deg, u.deg))
+            except Exception:
+                return SkyCoord(" ".join(parts), unit=(u.deg, u.deg))
+        return SkyCoord(text)
+    except Exception as exc:
+        raise ParseError(f"{name}: invalid SkyCoord {text!r} ({exc}).") from None
