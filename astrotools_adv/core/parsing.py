@@ -33,7 +33,54 @@ _BIN_OPS = {
 _UNARY_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg, ast.Invert: operator.invert}
 _MAX_POW = 10_000
 _MAX_NODES = 2_000
+_MAX_ARRAY_SIZE = 50_000_000
 _ALLOWED_MODULE_ROOTS = ("numpy", "astropy")
+
+# Denylisted attributes/modules to prevent file I/O, pickle/library loading, network/config access, etc.
+_DENYLISTED_ATTRIBUTES = {
+    "save", "savez", "savez_compressed", "savetxt", "tofile", "load", "loads",
+    "fromfile", "memmap", "DataSource", "genfromtxt", "loadtxt", "load_library",
+    "writeto", "write", "download_file", "clear_download_cache",
+}
+_DENYLISTED_MODULES = {
+    "numpy.ctypeslib", "numpy.f2py", "numpy.lib.npyio",
+    "astropy.io", "astropy.utils.data", "astropy.config",
+}
+
+
+def _safe_array_creator(func, *args, **kwargs):
+    # Check shape or size arguments to cap array sizes
+    size = None
+    if args:
+        first = args[0]
+        if isinstance(first, (int, np.integer)):
+            size = int(first)
+        elif isinstance(first, (tuple, list)):
+            prod = 1
+            for dim in first:
+                prod *= int(dim)
+            size = prod
+    elif "shape" in kwargs:
+        shape = kwargs["shape"]
+        if isinstance(shape, (int, np.integer)):
+            size = int(shape)
+        elif isinstance(shape, (tuple, list)):
+            prod = 1
+            for dim in shape:
+                prod *= int(dim)
+            size = prod
+    elif "size" in kwargs:
+        sz = kwargs["size"]
+        if isinstance(sz, (int, np.integer)):
+            size = int(sz)
+
+    if size is not None and size > _MAX_ARRAY_SIZE:
+        raise ParseError(f"Array size {size:,} exceeds maximum allowed size ({_MAX_ARRAY_SIZE:,}).")
+
+    if kwargs.get("allow_pickle", False):
+        raise ParseError("allow_pickle is not allowed.")
+
+    return func(*args, **kwargs)
 
 
 def default_namespace() -> Dict[str, Any]:
@@ -46,8 +93,14 @@ def default_namespace() -> Dict[str, Any]:
         "Angle": Angle, "SkyCoord": SkyCoord, "Time": Time,
         "sqrt": np.sqrt, "exp": np.exp, "log": np.log, "log10": np.log10,
         "sin": np.sin, "cos": np.cos, "tan": np.tan, "abs": abs,
-        "arange": np.arange, "linspace": np.linspace, "logspace": np.logspace,
-        "array": np.array, "zeros": np.zeros, "ones": np.ones,
+        "arange": lambda *a, **kw: _safe_array_creator(np.arange, *a, **kw),
+        "linspace": lambda *a, **kw: _safe_array_creator(np.linspace, *a, **kw),
+        "logspace": lambda *a, **kw: _safe_array_creator(np.logspace, *a, **kw),
+        "array": lambda *a, **kw: _safe_array_creator(np.array, *a, **kw),
+        "zeros": lambda *a, **kw: _safe_array_creator(np.zeros, *a, **kw),
+        "ones": lambda *a, **kw: _safe_array_creator(np.ones, *a, **kw),
+        "empty": lambda *a, **kw: _safe_array_creator(np.empty, *a, **kw),
+        "full": lambda *a, **kw: _safe_array_creator(np.full, *a, **kw),
         "float": float, "int": int, "len": len, "min": min, "max": max,
         "sum": sum, "round": round,
     }
@@ -89,12 +142,13 @@ def _eval(node: ast.AST, ns: Dict[str, Any]) -> Any:  # noqa: C901 - flat dispat
             raise ParseError(f"Unknown name {node.id!r}.")
         return ns[node.id]
     if isinstance(node, ast.Attribute):
-        if node.attr.startswith("_"):
+        if node.attr.startswith("_") or node.attr in _DENYLISTED_ATTRIBUTES:
             raise ParseError(f"Access to {node.attr!r} is not allowed.")
         value = getattr(_eval(node.value, ns), node.attr)
-        if isinstance(value, types.ModuleType) and not value.__name__.startswith(
-                _ALLOWED_MODULE_ROOTS):
-            raise ParseError(f"Access to module {value.__name__!r} is not allowed.")
+        if isinstance(value, types.ModuleType):
+            mod_name = value.__name__
+            if not mod_name.startswith(_ALLOWED_MODULE_ROOTS) or mod_name in _DENYLISTED_MODULES or any(mod_name.startswith(dm + ".") for dm in _DENYLISTED_MODULES):
+                raise ParseError(f"Access to module {mod_name!r} is not allowed.")
         return value
     if isinstance(node, ast.BinOp):
         op = _BIN_OPS.get(type(node.op))
@@ -121,6 +175,8 @@ def _eval(node: ast.AST, ns: Dict[str, Any]) -> Any:  # noqa: C901 - flat dispat
             if kw.arg is None:
                 raise ParseError("** arguments are not allowed.")
             kwargs[kw.arg] = _eval(kw.value, ns)
+        if kwargs.get("allow_pickle", False):
+            raise ParseError("allow_pickle is not allowed.")
         return func(*args, **kwargs)
     if isinstance(node, (ast.Tuple, ast.List)):
         items = [_eval(e, ns) for e in node.elts]
@@ -239,103 +295,43 @@ def parse_array(text: str, name: str = "values") -> np.ndarray:
 # Astronomy objects
 # --------------------------------------------------------------------------- #
 def parse_angle(text: str, default_unit: Any = u.deg, name: str = "angle") -> Angle:
-    """Parse ``'10.5'`` (``default_unit``), ``'10h30m'``, ``'-5d12m3s'``, ``'1.2 rad'``."""
     text = (text or "").strip()
     if not text:
-        raise ParseError(f"{name}: empty value.")
+        raise ParseError(f"{name}: empty angle.")
     try:
         return Angle(text, unit=default_unit)
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        return Angle(text.replace(",", "."), unit=default_unit)
-    except Exception as exc:  # noqa: BLE001
-        raise ParseError(f"{name}: cannot parse {text!r} as an angle ({exc}).") from None
-
-
-_NUMERIC_TIME_FORMATS = ("jd", "mjd", "unix", "jyear", "byear", "decimalyear", "gps",
-                         "cxcsec", "plot_date")
+    except Exception as exc:
+        raise ParseError(f"{name}: invalid angle {text!r}: {exc}") from exc
 
 
 def parse_time(text: str, fmt: Optional[str] = None, scale: Optional[str] = None,
                name: str = "time") -> Time:
-    """Parse ISO strings, ``'now'``, ``'J2000'``-style epochs, JD/MJD (with ``fmt``)."""
     text = (text or "").strip()
     if not text:
-        raise ParseError(f"{name}: empty value.")
-    kwargs: Dict[str, Any] = {}
-    if fmt and fmt != "auto":
-        kwargs["format"] = fmt
-    if scale and scale != "auto":
-        kwargs["scale"] = scale
+        raise ParseError(f"{name}: empty time.")
     try:
+        kwargs = {}
+        if fmt:
+            kwargs["format"] = fmt
+        if scale:
+            kwargs["scale"] = scale
         if text.lower() == "now":
             return Time.now()
-        if fmt in (None, "auto") and re.fullmatch(r"[JB]\d{4}(\.\d+)?", text):
-            return Time(text, format="jyear_str" if text[0] == "J" else "byear_str", **{
-                k: v for k, v in kwargs.items() if k != "format"})
-        if fmt in _NUMERIC_TIME_FORMATS:
-            return Time(float(text.replace(",", ".")), **kwargs)
         return Time(text, **kwargs)
-    except Exception as exc:  # noqa: BLE001
-        raise ParseError(f"{name}: cannot parse {text!r} ({exc}).") from None
+    except Exception as exc:
+        raise ParseError(f"{name}: invalid time {text!r}: {exc}") from exc
 
 
-def parse_skycoord(text: str, frame: str = "icrs", unit: Any = None,
-                   name: str = "coordinate") -> SkyCoord:
-    """Parse ``'10.68 41.27'``, ``'00h42m44s +41d16m09s'`` or a resolvable name.
-
-    Names (``'M31'``) need network access via astropy's Sesame resolver and are
-    only tried when the text contains letters that cannot be a sexagesimal.
-    """
+def parse_skycoord(text: str, name: str = "coordinates") -> SkyCoord:
     text = (text or "").strip()
     if not text:
-        raise ParseError(f"{name}: empty value.")
-    attempts: List[Exception] = []
-    # In the conventional two-coordinate form, a colon in the first field or
-    # three numeric fields for RA signals implicit sexagesimal hours. Plain
-    # decimal pairs (for example, "10.68 41.27") continue to mean degrees.
-    fields = text.replace(",", " ").split()
-    implicit_sexagesimal_ra = bool(fields) and (
-        ":" in fields[0]
-        or (
-            len(fields) == 6
-            and all(re.fullmatch(r"[+-]?[0-9]+(?:[.][0-9]+)?", field)
-                    for field in fields)
-        )
-    )
-    coordinate_text = text.replace(",", " ")
-    if implicit_sexagesimal_ra and ":" not in fields[0] and len(fields) == 6:
-        # Astropy treats six whitespace-separated fields as degrees even when
-        # hourangle is supplied. Mark the RA and declination units explicitly.
-        coordinate_text = "{}h{}m{}s {}d{}m{}s".format(*fields)
-    if unit is not None:
-        unit_options = [unit, (u.hourangle, u.deg)]
-    elif implicit_sexagesimal_ra:
-        unit_options = [(u.hourangle, u.deg), (u.deg, u.deg)]
-    else:
-        unit_options = [(u.deg, u.deg), (u.hourangle, u.deg)]
-    for coordinate_unit in [*unit_options, None]:
-        kwargs = {} if coordinate_unit is None else {"unit": coordinate_unit}
-        try:
-            return SkyCoord(coordinate_text, frame=frame, **kwargs)
-        except Exception as exc:  # noqa: BLE001
-            attempts.append(exc)
-    if re.search(r"[A-Za-z]{2,}", text) and not re.search(r"\d+\s*[hdms:]", text):
-        try:
-            return SkyCoord.from_name(text, frame=frame)
-        except Exception as exc:  # noqa: BLE001
-            raise ParseError(f"{name}: cannot resolve {text!r} ({exc}).") from None
-    raise ParseError(f"{name}: cannot parse {text!r} ({attempts[-1]}).")
-
-
-def split_lines(text: str) -> List[str]:
-    """Non-empty, stripped, non-comment lines."""
-    return [ln.strip() for ln in (text or "").splitlines()
-            if ln.strip() and not ln.strip().startswith("#")]
-
-
-def format_exception(exc: BaseException) -> str:
-    """One readable line for dialogs."""
-    msg = str(exc).strip()
-    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+        raise ParseError(f"{name}: empty coordinates.")
+    try:
+        # Check if it has a comma or two distinct whitespace-separated coordinate parts
+        if "," in text:
+            parts = [p.strip() for p in text.split(",", 1)]
+            return SkyCoord(parts[0], parts[1], unit=(u.deg, u.deg))
+        # Try parsing as single string representation (e.g. 'RA Dec' or sexagesimal)
+        return SkyCoord(text)
+    except Exception as exc:
+        raise ParseError(f"{name}: invalid coordinates {text!r}: {exc}") from exc
