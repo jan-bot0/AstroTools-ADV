@@ -17,8 +17,13 @@ def test_safe_eval_basic():
     assert q.unit == u.m and list(q.value) == [0, 0.5, 1]
 
 
-@pytest.mark.parametrize("bad", ["__import__('os')", "u.__class__", "np.os", "x", "",
-                                 "lambda: 1", "[i for i in range(3)]", "1 +", "2**100000"])
+@pytest.mark.parametrize("bad", [
+    "__import__('os')", "u.__class__", "np.os", "x", "",
+    "lambda: 1", "[i for i in range(3)]", "1 +", "2**100000",
+    "np.save('x', [1])", "np.load('x', allow_pickle=True)",
+    "np.ctypeslib.load_library('a', 'b')", "np.ones(10**9)",
+    "astropy.io.fits.writeto('a.fits', 1)", "astropy.utils.data.download_file('http://example.com')"
+])
 def test_safe_eval_rejects(bad):
     with pytest.raises(p.ParseError):
         p.safe_eval(bad)
